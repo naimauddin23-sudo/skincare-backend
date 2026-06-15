@@ -1,0 +1,543 @@
+// dotenv/config MUST be the very first import.
+// With ESM all static imports are hoisted before any code runs, so
+// 'import dotenv; dotenv.config()' fires AFTER other modules are already
+// evaluated. Importing the side-effect entry point directly fixes this.
+import "dotenv/config";
+
+// Validate required environment variables at startup — fail fast rather than
+// silently running with unsafe defaults.
+const REQUIRED_ENV = [
+  "JWT_SECRET",
+  "MONGODB_URI",
+  "CLOUDINARY_CLOUD_NAME",
+  "CLOUDINARY_API_KEY",
+  "CLOUDINARY_API_SECRET",
+  "STORE_ID",
+  "STORE_PASSWORD",
+];
+const missingEnv = REQUIRED_ENV.filter((k) => !process.env[k]);
+if (missingEnv.length > 0) {
+  console.error(
+    `FATAL: Missing required environment variables: ${missingEnv.join(", ")}`,
+  );
+  process.exit(1);
+}
+
+import express from "express";
+import cors from "cors";
+import helmet from "helmet";
+import compression from "compression";
+import SSLCommerzPayment from "sslcommerz-lts";
+import mongoose from "mongoose";
+import cookieParser from "cookie-parser";
+
+import authRoutes from "./routes/auth.js";
+import adminRoutes from "./routes/admin.js";
+import productRoutes from "./routes/products.js";
+import blogRoutes from "./routes/blog.js";
+import userRoutes from "./routes/user.js";
+import orderRoutes from "./routes/orders.js";
+import couponRoutes from "./routes/coupons.js";
+import checkoutSessionsRouter from "./routes/checkoutSessions.js";
+import analyticsRoutes from "./routes/analytics.js";
+import brandRoutes from "./routes/brands.js";
+import { syncActiveShipments } from "./lib/shipmentTracking.js";
+import { seedDefaultsIfEmpty } from "./lib/courierDefaults.js";
+import { generalLimiter } from "./lib/rateLimiters.js";
+import logger from "./lib/logger.js";
+import { sendAbandonedCartEmail } from "./lib/mailer.js";
+
+const app = express();
+
+// Allowed origins: explicit whitelist only — never reflect unknown origins.
+// Add all production domains + Vercel preview pattern to ALLOWED_ORIGINS env var.
+const ALLOWED_ORIGINS = new Set(
+  (
+    process.env.ALLOWED_ORIGINS ||
+    "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173"
+  )
+    .split(",")
+    .map((o) => o.trim())
+    .filter(Boolean),
+);
+// Optional: allow Vercel preview URLs matching a pattern, e.g. ^https://yourhaatfrontend-[a-z0-9-]+\.vercel\.app$
+const VERCEL_PATTERN = process.env.VERCEL_PROJECT_PATTERN
+  ? new RegExp(process.env.VERCEL_PROJECT_PATTERN)
+  : null;
+
+const store_id = process.env.STORE_ID;
+const store_passwd = process.env.STORE_PASSWORD;
+const is_live = process.env.IS_LIVE === "true";
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  const isAllowed =
+    origin &&
+    (ALLOWED_ORIGINS.has(origin) ||
+      (VERCEL_PATTERN && VERCEL_PATTERN.test(origin)));
+  if (isAllowed) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Access-Control-Allow-Credentials", "true");
+  }
+  res.setHeader(
+    "Access-Control-Allow-Methods",
+    "GET,POST,PUT,PATCH,DELETE,OPTIONS",
+  );
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+
+  if (req.method === "OPTIONS") {
+    return res.sendStatus(204);
+  }
+
+  next();
+});
+
+app.use(compression());
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: "cross-origin" },
+    contentSecurityPolicy: false,
+  }),
+);
+app.use(express.json());
+app.use(cookieParser());
+app.use(generalLimiter);
+
+const PORT = process.env.PORT || 5000;
+
+// Connect to MongoDB (with fallback if SRV DNS lookup fails)
+const MONGODB_URI = process.env.MONGODB_URI || process.env.MONGO_URI;
+const MONGODB_URI_DIRECT = process.env.MONGODB_URI_DIRECT;
+
+const MONGO_OPTS = {
+  serverSelectionTimeoutMS: 60000,
+  socketTimeoutMS: 45000,
+  connectTimeoutMS: 30000,
+  family: 4,
+};
+
+async function connectMongo() {
+  try {
+    await mongoose.connect(MONGODB_URI, MONGO_OPTS);
+    logger.info("MongoDB connected");
+    await seedDefaultsIfEmpty();
+  } catch (err) {
+    const isSrvLookupFailure =
+      err?.syscall === "querySrv" || err?.code === "ECONNREFUSED";
+    if (isSrvLookupFailure && MONGODB_URI_DIRECT) {
+      logger.warn(
+        "MongoDB SRV lookup failed; trying MONGODB_URI_DIRECT fallback...",
+      );
+      await mongoose.connect(MONGODB_URI_DIRECT, MONGO_OPTS);
+      logger.info("MongoDB connected (direct URI fallback)");
+      await seedDefaultsIfEmpty();
+      return;
+    }
+    logger.error({ err }, "MongoDB connection error");
+  }
+}
+
+connectMongo();
+
+app.get("/", (req, res) => {
+  res.send("Welcome to YourHaat Backend!");
+});
+
+app.use("/api/auth", authRoutes);
+
+app.use("/api/admin", adminRoutes); // here have all of the admin related routes like user management, product management, order management etc.
+
+app.use("/api/user", userRoutes); // user-level endpoints for profile, addresses, etc.
+
+app.use("/api/orders", orderRoutes); // order placement, payment callbacks, order history
+
+app.use("/api/coupons", couponRoutes); // coupon listing, eligibility checking, progress indicators
+
+app.use("/api/products", productRoutes); //here have all of the product related routes like add product, update product, delete product, get products etc.
+
+app.use("/api/blog", blogRoutes); //here have all of the blog related routes like add blog, update blog, delete blog, get blogs etc.
+
+app.use("/api/checkout-sessions", checkoutSessionsRouter);
+app.use("/api/analytics", analyticsRoutes); // checkout session tracking for abandoned checkout feature
+app.use("/api/brands", brandRoutes);
+
+// Public: list active occasion sections (used by homepage)
+app.get("/api/occasions", async (req, res) => {
+  try {
+    const { default: OccasionSection } =
+      await import("./models/OccasionSection.js");
+    const items = await OccasionSection.find({ isActive: true }).sort({
+      order: 1,
+      createdAt: 1,
+    });
+    res.json({ items });
+  } catch (err) {
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// Public: list active featured sections with populated products (used by homepage)
+app.get("/api/featured", async (req, res) => {
+  try {
+    const { default: FeaturedSection } =
+      await import("./models/FeaturedSection.js");
+    const { default: Product } = await import("./models/Product.js");
+    const sections = await FeaturedSection.find({ isActive: true }).sort({
+      order: 1,
+      createdAt: 1,
+    });
+
+    const result = await Promise.all(
+      sections.map(async (sec) => {
+        let products = [];
+        if (sec.productIds && sec.productIds.length > 0) {
+          // manual product list
+          products = await Product.find({
+            _id: { $in: sec.productIds },
+            status: { $ne: "archived" },
+          });
+          // preserve admin order
+          const idOrder = sec.productIds.map((id) => id.toString());
+          products.sort(
+            (a, b) =>
+              idOrder.indexOf(a._id.toString()) -
+              idOrder.indexOf(b._id.toString()),
+          );
+        } else if (sec.categoryId) {
+          // auto-pull from category
+          products = await Product.find({
+            categoryId: sec.categoryId,
+            status: { $ne: "archived" },
+          })
+            .sort({ updatedAt: -1 })
+            .limit(sec.limit || 10);
+        }
+        return { ...sec.toObject(), products };
+      }),
+    );
+
+    res.json({ items: result });
+  } catch (err) {
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// Public: list active promo strip items (used below homepage banner)
+app.get("/api/promo-strip", async (req, res) => {
+  try {
+    const { default: PromoStripItem } =
+      await import("./models/PromoStripItem.js");
+    const items = await PromoStripItem.find({ isActive: true }).sort({
+      order: 1,
+      createdAt: 1,
+    });
+    res.json({ items });
+  } catch (err) {
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// Public: list active promo panels (used by Popular Picks left panel)
+app.get("/api/promo-panels", async (req, res) => {
+  try {
+    const { default: PromoPanel } = await import("./models/PromoPanel.js");
+    const items = await PromoPanel.find({ isActive: true }).sort({
+      order: 1,
+      createdAt: 1,
+    });
+    res.json({ items });
+  } catch (err) {
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// Public: list active banner slides (used by homepage)
+app.get("/api/banners", async (req, res) => {
+  try {
+    const { default: Banner } = await import("./models/Banner.js");
+    const items = await Banner.find({ isActive: true }).sort({
+      order: 1,
+      createdAt: 1,
+    });
+    res.json({ items });
+  } catch (err) {
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// Public: get active popup (used by frontend on page load)
+app.get("/api/popup", async (req, res) => {
+  try {
+    const { default: Popup } = await import("./models/Popup.js");
+    const popup = await Popup.findOne({ isActive: true });
+    res.json({ popup: popup || null });
+  } catch (err) {
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// Public: list active discount offers (used by OffersToSayYes on homepage)
+app.get("/api/discounts", async (req, res) => {
+  try {
+    const { default: Discount } = await import("./models/Discount.js");
+    const items = await Discount.find({ isActive: true }).sort({
+      order: 1,
+      createdAt: 1,
+    });
+    res.json({ items });
+  } catch (err) {
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// Public: batched homepage data — replaces 7 separate network calls with one.
+// Optional Redis cache with 5-minute TTL if REDIS_URL is set.
+app.get("/api/homepage", async (req, res) => {
+  const CACHE_KEY = "homepage:v1";
+  const CACHE_TTL = 300; // seconds
+
+  // Try Redis cache first
+  let redisClient = null;
+  try {
+    if (process.env.REDIS_URL) {
+      const { createClient } = await import("redis");
+      redisClient = createClient({ url: process.env.REDIS_URL });
+      await redisClient.connect();
+      const cached = await redisClient.get(CACHE_KEY);
+      if (cached) {
+        res.setHeader("X-Cache", "HIT");
+        return res.json(JSON.parse(cached));
+      }
+    }
+  } catch {
+    /* Redis unavailable — fall through to DB */
+  }
+
+  try {
+    const [
+      { default: Banner },
+      { default: OccasionSection },
+      { default: FeaturedSection },
+      { default: Product },
+      { default: PromoStripItem },
+      { default: PromoPanel },
+      { default: Popup },
+      { default: Discount },
+    ] = await Promise.all([
+      import("./models/Banner.js"),
+      import("./models/OccasionSection.js"),
+      import("./models/FeaturedSection.js"),
+      import("./models/Product.js"),
+      import("./models/PromoStripItem.js"),
+      import("./models/PromoPanel.js"),
+      import("./models/Popup.js"),
+      import("./models/Discount.js"),
+    ]);
+
+    const [
+      banners,
+      occasions,
+      featuredSections,
+      promoStrip,
+      promoPanels,
+      popup,
+      discounts,
+    ] = await Promise.all([
+      Banner.find({ isActive: true }).sort({ order: 1, createdAt: 1 }).lean(),
+      OccasionSection.find({ isActive: true })
+        .sort({ order: 1, createdAt: 1 })
+        .lean(),
+      FeaturedSection.find({ isActive: true })
+        .sort({ order: 1, createdAt: 1 })
+        .lean(),
+      PromoStripItem.find({ isActive: true })
+        .sort({ order: 1, createdAt: 1 })
+        .lean(),
+      PromoPanel.find({ isActive: true })
+        .sort({ order: 1, createdAt: 1 })
+        .lean(),
+      Popup.findOne({ isActive: true }).lean(),
+      Discount.find({ isActive: true }).sort({ order: 1, createdAt: 1 }).lean(),
+    ]);
+
+    // Hydrate featured sections with products
+    const featured = await Promise.all(
+      featuredSections.map(async (sec) => {
+        let products = [];
+        if (sec.productIds && sec.productIds.length > 0) {
+          products = await Product.find({
+            _id: { $in: sec.productIds },
+            status: { $ne: "archived" },
+          }).lean();
+          const idOrder = sec.productIds.map((id) => id.toString());
+          products.sort(
+            (a, b) =>
+              idOrder.indexOf(a._id.toString()) -
+              idOrder.indexOf(b._id.toString()),
+          );
+        } else if (sec.categoryId) {
+          products = await Product.find({
+            categoryId: sec.categoryId,
+            status: { $ne: "archived" },
+          })
+            .sort({ updatedAt: -1 })
+            .limit(sec.limit || 10)
+            .lean();
+        }
+        return { ...sec, products };
+      }),
+    );
+
+    const payload = {
+      banners,
+      occasions,
+      featured,
+      promoStrip,
+      promoPanels,
+      popup,
+      discounts,
+    };
+
+    // Cache in Redis
+    if (redisClient) {
+      try {
+        await redisClient.setEx(CACHE_KEY, CACHE_TTL, JSON.stringify(payload));
+      } catch {
+        /* ignore cache write failures */
+      }
+    }
+
+    res.setHeader("X-Cache", "MISS");
+    res.json(payload);
+  } catch (err) {
+    res.status(500).json({ error: "Server error" });
+  } finally {
+    if (redisClient) redisClient.quit().catch(() => {});
+  }
+});
+
+// Public: join product waitlist
+app.post("/api/waitlist", async (req, res) => {
+  try {
+    const { productId, productTitle, email, phone } = req.body;
+    if (!productId)
+      return res.status(400).json({ error: "productId is required" });
+    if (!email && !phone)
+      return res.status(400).json({ error: "email or phone is required" });
+    const { default: Waitlist } = await import("./models/Waitlist.js");
+    // Deduplicate: prevent same contact joining waitlist for the same product twice
+    const dupFilter = { productId };
+    if (email) dupFilter.email = email.trim().toLowerCase();
+    else if (phone) dupFilter.phone = phone.trim();
+    const existing = await Waitlist.findOne(dupFilter);
+    if (existing)
+      return res
+        .status(200)
+        .json({ ok: true, entry: existing, duplicate: true });
+    const entry = await Waitlist.create({
+      productId,
+      productTitle,
+      email: email ? email.trim().toLowerCase() : undefined,
+      phone: phone ? phone.trim() : undefined,
+    });
+    res.status(201).json({ ok: true, entry });
+  } catch (err) {
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// Global error handler — catches any unhandled errors thrown in route handlers
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  const status = err.status || err.statusCode || 500;
+  const message = status < 500 ? err.message : "Internal server error";
+  if (status >= 500) {
+    logger.error({ err, method: req.method, url: req.url }, "Unhandled error");
+  }
+  res.status(status).json({ error: message });
+});
+
+app.listen(PORT, () => {
+  logger.info(`Server is running on port ${PORT}`);
+
+  // Flash sale auto-expiry: clear flashSale flag on products past their end time
+  setInterval(
+    async () => {
+      try {
+        const { default: Product } = await import("./models/Product.js");
+        const result = await Product.updateMany(
+          { flashSale: true, flashSaleEndsAt: { $lt: new Date() } },
+          { $set: { flashSale: false } },
+        );
+        if (result.modifiedCount > 0) {
+          logger.info(
+            `Flash sale expiry: cleared ${result.modifiedCount} product(s)`,
+          );
+        }
+      } catch (err) {
+        logger.warn({ err }, "Flash sale expiry job failed");
+      }
+    },
+    5 * 60 * 1000,
+  );
+
+  // Abandoned cart email: runs every 15 minutes
+  // Targets sessions with an email, still incomplete, not yet emailed, last updated > 1hr ago
+  const abandonedCartIntervalMs = 15 * 60 * 1000;
+  setInterval(async () => {
+    if (process.env.ABANDONED_CART_EMAILS !== "true") return;
+    try {
+      const CheckoutSession = (await import("./models/CheckoutSession.js"))
+        .default;
+      const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+      const sessions = await CheckoutSession.find({
+        userEmail: { $exists: true, $ne: null, $ne: "" },
+        status: "incomplete",
+        completedAt: null,
+        abandonedEmailSent: { $ne: true },
+        updatedAt: { $lt: oneHourAgo },
+      })
+        .limit(50)
+        .lean();
+
+      for (const session of sessions) {
+        try {
+          await sendAbandonedCartEmail(session);
+          await CheckoutSession.updateOne(
+            { _id: session._id },
+            {
+              $set: {
+                abandonedEmailSent: true,
+                abandonedEmailSentAt: new Date(),
+              },
+            },
+          );
+        } catch {}
+      }
+      if (sessions.length > 0) {
+        logger.info(
+          `Abandoned cart: sent ${sessions.length} recovery email(s)`,
+        );
+      }
+    } catch (err) {
+      logger.warn({ err }, "Abandoned cart job failed");
+    }
+  }, abandonedCartIntervalMs);
+
+  const syncIntervalMs = Number(
+    process.env.SHIPMENT_SYNC_INTERVAL_MS || 15 * 60 * 1000,
+  );
+  if (syncIntervalMs > 0) {
+    setInterval(async () => {
+      try {
+        const results = await syncActiveShipments(25);
+        const synced = results.filter((r) => r.ok && !r.skipped).length;
+        if (synced > 0) {
+          logger.info(`Shipment sync: updated ${synced} order(s)`);
+        }
+      } catch (err) {
+        logger.warn({ err }, "Shipment sync job failed");
+      }
+    }, syncIntervalMs);
+  }
+});
